@@ -12,6 +12,11 @@ const SFX_PLAYER_COUNT := 4
 
 const TEXTS := {
 	"zh": {
+		"order.melee": "交战",
+		"order.charge": "冲锋",
+		"order.advance": "接敌推进",
+		"order.march": "行军",
+		"order.hold": "驻守",
 		"menu.subtitle": "宏观世界地图 · 微观战术战斗",
 		"menu.language": "语言",
 		"menu.sound": "声音",
@@ -31,7 +36,7 @@ const TEXTS := {
 		"map.desert": "沙漠",
 		"map.grassland": "草原",
 		"map.mountain": "高山",
-		"battle.instructions": "左键选兵/划线移动 · Ctrl+左键拖拽防御线 · 右键移动 · C 冲锋 · T 同类\nCtrl+1~9 编队 · 1~9 选队 · 滚轮缩放 · 中键平移 · R 重开",
+		"battle.instructions": "左键选兵/划线移动 · Ctrl+左键拖拽防御线 · 右键移动 · Shift+右键接敌推进 · H 停驻 · C 冲锋 · T 同类\nCtrl+1~9 编队 · 1~9 选队 · 滚轮缩放 · 中键平移 · R 重开",
 		"battle.counter": "克制：长矛兵反骑，对轻骑兵伤害 ×2",
 		"battle.status": "我方 %d  ·  敌方 %d  ·  已选 %d%s",
 		"unit.spearman": "长矛兵",
@@ -53,6 +58,11 @@ const TEXTS := {
 		"macro.last_loss": "上一战：失败",
 	},
 	"en": {
+		"order.melee": "In melee",
+		"order.charge": "Charging",
+		"order.advance": "Advancing",
+		"order.march": "Marching",
+		"order.hold": "Holding",
 		"menu.subtitle": "Macro world map · Tactical micro battles",
 		"menu.language": "Language",
 		"menu.sound": "Sound",
@@ -72,7 +82,7 @@ const TEXTS := {
 		"map.desert": "Desert",
 		"map.grassland": "Grassland",
 		"map.mountain": "Mountains",
-		"battle.instructions": "LMB select / draw move · Ctrl+LMB drag: defense line · RMB move · C charge · T same type\nCtrl+1~9 group · 1~9 select group · Wheel zoom · MMB pan · R restart",
+		"battle.instructions": "LMB select / draw move · Ctrl+LMB drag: defense line · RMB move · Shift+RMB advance · H halt · C charge · T same type\nCtrl+1~9 group · 1~9 select group · Wheel zoom · MMB pan · R restart",
 		"battle.counter": "Counter: Spearmen deal ×2 damage to Light Cavalry",
 		"battle.status": "Units %d  ·  Enemy %d  ·  Selected %d%s",
 		"unit.spearman": "Spearmen",

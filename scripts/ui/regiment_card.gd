@@ -11,6 +11,7 @@ var display_name: String = ""
 var alive_count: int = 0
 var hp_fraction: float = 1.0
 var is_card_selected: bool = false
+var activity_text: String = ""
 var defeated: bool = false
 var _hovered: bool = false
 
@@ -32,7 +33,8 @@ func setup(unit_regiment: Regiment, font: Font, color: Color, name: String) -> v
 	queue_redraw()
 
 
-func set_status(count: int, health: float, selected: bool) -> void:
+func set_status(count: int, health: float, selected: bool, activity: String) -> void:
+	activity_text = activity
 	alive_count = count
 	hp_fraction = clampf(health, 0.0, 1.0)
 	is_card_selected = selected
@@ -120,6 +122,8 @@ func _draw() -> void:
 		draw_string(ui_font, Vector2(39.0, 24.0), display_name, HORIZONTAL_ALIGNMENT_LEFT, 78.0, 13, Color(0.92, 0.94, 0.96))
 		var count_text := "%d/%d" % [alive_count, regiment.unit_ids.size() if regiment != null else 0]
 		draw_string(ui_font, Vector2(39.0, 43.0), count_text, HORIZONTAL_ALIGNMENT_LEFT, 78.0, 12, Color(0.65, 0.72, 0.78))
+
+		draw_string(ui_font, Vector2(9.0, 58.0), activity_text, HORIZONTAL_ALIGNMENT_LEFT, 108.0, 12, Color(0.85, 0.88, 0.91))
 
 	var bar_rect := Rect2(Vector2(8.0, 64.0), Vector2(110.0, 6.0))
 	draw_rect(bar_rect, Color(0.02, 0.03, 0.04, 1.0), true)

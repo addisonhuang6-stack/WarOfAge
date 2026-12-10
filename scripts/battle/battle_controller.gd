@@ -570,11 +570,35 @@ func _update_regiment_cards() -> void:
 		if not (value is Regiment):
 			continue
 		var regiment: Regiment = value
+		var soldiers := regiment.alive_units(units_by_id)
 		card.set_status(
-			regiment.alive_count(units_by_id),
+			soldiers.size(),
 			regiment.hp_fraction(units_by_id),
-			_regiment_selected(regiment)
+			_regiment_selected(regiment),
+			_regiment_activity(soldiers)
 		)
+
+
+## Show contact first, even when only the leading rank is fighting.
+func _regiment_activity(soldiers: Array[UnitBase]) -> String:
+	if soldiers.is_empty():
+		return ""
+	var charging := false
+	var advancing := false
+	var moving := false
+	for soldier in soldiers:
+		if soldier.in_contact_combat():
+			return GameSettings.t("order.melee")
+		charging = charging or soldier.is_charging
+		advancing = advancing or soldier.attack_moving
+		moving = moving or not soldier.move_points.is_empty()
+	if charging:
+		return GameSettings.t("order.charge")
+	if advancing:
+		return GameSettings.t("order.advance")
+	if moving:
+		return GameSettings.t("order.march")
+	return GameSettings.t("order.hold")
 
 
 func _box_select(from: Vector2, to: Vector2, additive: bool) -> void:
@@ -632,14 +656,14 @@ func _pan_camera(screen_delta: Vector2) -> void:
 	_camera_target_position.z = clampf(_camera_target_position.z, CAMERA_BOUNDS_MIN.y, CAMERA_BOUNDS_MAX.y)
 
 
-func _issue_move(points: Array[Vector3]) -> void:
+func _issue_move(points: Array[Vector3], order: StringName = &"move") -> void:
 	if points.is_empty() or selected_units.is_empty():
 		return
-	_issue_move_for_units(selected_units, points, 0)
+	_issue_move_for_units(selected_units, points, 0, order)
 
 
 ## 为每个单位生成带自身阵型偏移的移动命令，转弯时保持相对队列。
-func _issue_move_for_units(units: Array[UnitBase], points: Array[Vector3], command_player_id: int) -> void:
+func _issue_move_for_units(units: Array[UnitBase], points: Array[Vector3], command_player_id: int, order: StringName = &"move") -> void:
 	if points.is_empty() or units.is_empty():
 		return
 	var valid_units: Array[UnitBase] = []
@@ -666,7 +690,7 @@ func _issue_move_for_units(units: Array[UnitBase], points: Array[Vector3], comma
 		for point in points:
 			waypoints.append(Vector3(point.x + offset.x, 0.0, point.z + offset.z))
 		var command := Command.new()
-		command.type = &"move"
+		command.type = order
 		command.player_id = command_player_id
 		command.unit_ids.assign([unit.instance_id])
 		command.waypoints.assign(waypoints)
@@ -675,8 +699,9 @@ func _issue_move_for_units(units: Array[UnitBase], points: Array[Vector3], comma
 		tick += 1
 		EventBus.command_issued.emit(command)
 	if command_player_id == 0:
-		_show_command_pulse(center, Color(0.35, 0.82, 1.0, 0.9), 0.18 + _average_radius(valid_units) * 2.0)
-		GameSettings.play_move_confirm()
+		var color := Color.CORAL if order == &"attack_move" else Color(0.35, 0.82, 1.0, 0.9)
+		_show_command_pulse(center, color, 0.18 + _average_radius(valid_units) * 2.0)
+		GameSettings.play_move_confirm(0.86 if order == &"attack_move" else 1.0)
 
 
 func _average_radius(units: Array[UnitBase]) -> float:
@@ -708,6 +733,22 @@ func _formation_slots(count: int, center: Vector3, forward: Vector3, average_rad
 		var depth := (float(row) - (float(rows) - 1.0) * 0.5) * spacing
 		slots.append(center + right * lateral - flat_forward * depth)
 	return slots
+
+
+func _issue_halt() -> void:
+	if selected_units.is_empty():
+		return
+	var command := Command.new()
+	command.type = &"halt"
+	command.player_id = 0
+	command.tick = Engine.get_process_frames()
+	var center := Vector3.ZERO
+	for unit in selected_units:
+		command.unit_ids.append(unit.instance_id)
+		center += unit.global_position
+	EventBus.command_issued.emit(command)
+	_show_command_pulse(center / float(selected_units.size()), Color.WHITE, 0.24)
+	GameSettings.play_move_confirm(0.62)
 
 
 func _issue_charge() -> void:
@@ -936,6 +977,8 @@ func _unhandled_input(event: InputEvent) -> void:
 					_select_control_group(group_index)
 			elif event.keycode == KEY_T:
 				_select_same_type()
+			elif event.keycode == KEY_H and not event.echo:
+				_issue_halt()
 			elif event.keycode == KEY_C:
 				_issue_charge()
 		return
@@ -967,7 +1010,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			_handle_left_button(event)
 		elif event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
 			if not selected_units.is_empty():
-				_issue_move([_mouse_to_ground(event.position)])
+				_issue_move([_mouse_to_ground(event.position)], &"attack_move" if event.shift_pressed else &"move")
 	elif event is InputEventMouseMotion:
 		_handle_motion(event)
 
@@ -1187,7 +1230,7 @@ func _update_path_lines() -> void:
 			points.append(Vector3(point.x, 0.06, point.z))
 		var color := Color(0.45, 0.45, 0.45, 0.65)
 		if unit.is_selected:
-			color = Color(1.0, 0.85, 0.3, 0.9)
+			color = Color.CORAL if unit.attack_moving else Color(1.0, 0.85, 0.3, 0.9)
 		for i in range(points.size() - 1):
 			_path_mesh.surface_set_color(color)
 			_path_mesh.surface_add_vertex(points[i])
@@ -1278,36 +1321,46 @@ func _return_to_world() -> void:
 
 
 func _enemy_ai_step() -> void:
-	var enemies: Array[UnitBase] = []
 	var players: Array[UnitBase] = []
-	var any_engaged := false
-	for id in units_by_id:
-		var unit: UnitBase = units_by_id[id]
-		if not is_instance_valid(unit) or unit.hp <= 0.0:
+	for regiment in player_regiments:
+		players.append_array(regiment.alive_units(units_by_id))
+	if players.is_empty():
+		return
+	for regiment in enemy_regiments:
+		var soldiers := regiment.alive_units(units_by_id)
+		if soldiers.is_empty():
 			continue
-		if unit.player_id == 0:
-			players.append(unit)
+		var center := regiment.centroid(units_by_id)
+		var target := _nearest_unit(center, players)
+		var distance := center.distance_to(target.global_position)
+		# Use square slots on the approach. At the front, close the last gap
+		# individually so empty rear slots cannot keep the fight stalled.
+		var frontage := sqrt(float(soldiers.size())) * _average_radius(soldiers) * 3.0
+		if distance <= frontage * 2.0:
+			for soldier in soldiers:
+				if soldier.is_charging or soldier.in_contact_combat():
+					continue
+				var opponent := _nearest_unit(soldier.global_position, players)
+				var goal := opponent.global_position
+				if soldier.move_points.is_empty() or soldier.move_points.back().distance_to(goal) > UnitBase.CONTACT_TOLERANCE:
+					_issue_move_for_units([soldier], [goal], 1, &"attack_move")
 		else:
-			if unit.melee_target != null:
-				any_engaged = true
-			elif not unit.is_charging:
-				enemies.append(unit)
-	if enemies.is_empty() or players.is_empty():
-		return
-	# 一旦前线接战，停止重新下令，让双方在阵型原位对拼。
-	if any_engaged:
-		return
-	var centroid := Vector3.ZERO
-	for unit in enemies:
-		centroid += unit.global_position
-	centroid /= float(enemies.size())
-	var target := players[0]
-	var nearest_distance := Vector2(target.global_position.x - centroid.x, target.global_position.z - centroid.z).length()
-	for candidate in players:
-		var distance := Vector2(candidate.global_position.x - centroid.x, candidate.global_position.z - centroid.z).length()
-		if distance < nearest_distance:
-			target = candidate
-			nearest_distance = distance
-	if nearest_distance <= 0.6:
-		return
-	_issue_move_for_units(enemies, [Vector3(target.global_position.x, 0.0, target.global_position.z)], 1)
+			var marching: Array[UnitBase] = []
+			for soldier in soldiers:
+				if soldier.is_charging or soldier.in_contact_combat():
+					continue
+				if soldier.move_points.is_empty() or soldier.move_points.back().distance_to(target.global_position) > frontage:
+					marching.append(soldier)
+			if not marching.is_empty():
+				_issue_move_for_units(marching, [target.global_position], 1, &"attack_move")
+
+
+func _nearest_unit(point: Vector3, candidates: Array[UnitBase]) -> UnitBase:
+	var best := candidates[0]
+	var best_distance := INF
+	for unit in candidates:
+		var distance := point.distance_squared_to(unit.global_position)
+		if distance < best_distance:
+			best = unit
+			best_distance = distance
+	return best

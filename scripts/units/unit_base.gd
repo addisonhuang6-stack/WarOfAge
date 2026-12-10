@@ -30,6 +30,7 @@ var move_points: Array[Vector3] = []
 
 ## 到达路径终点后恢复的阵型朝向（防御线命令）。
 var hold_facing: Vector3 = Vector3.ZERO
+var attack_moving: bool = false
 
 ## 当前攻击目标；为 null 时按索敌规则自动寻找。
 var current_target: UnitBase = null
@@ -118,9 +119,12 @@ func _physics_process(delta: float) -> void:
 		_process_charge(delta)
 	else:
 		if not move_points.is_empty():
-			melee_target = null
-			current_target = null
-			_follow_path(delta)
+			if not attack_moving or not _fight_on_route():
+				melee_target = null
+				current_target = null
+				_follow_path(delta)
+				if move_points.is_empty():
+					attack_moving = false
 		else:
 			if melee_target != null and (not is_instance_valid(melee_target) or melee_target.hp <= 0.0):
 				melee_target = null
@@ -158,7 +162,8 @@ func receive_command(command: Command) -> void:
 	if not (instance_id in command.unit_ids):
 		return
 	match command.type:
-		&"move":
+		&"move", &"attack_move":
+			attack_moving = command.type == &"attack_move"
 			_cancel_charge()
 			_cancel_attack_state()
 			melee_target = null
@@ -175,6 +180,13 @@ func receive_command(command: Command) -> void:
 			first_direction.y = 0.0
 			if first_direction.length() > 0.001:
 				_desired_facing = first_direction.normalized()
+		&"halt":
+			_cancel_charge()
+			move_points.clear()
+			attack_moving = false
+			_move_velocity = Vector3.ZERO
+			hold_facing = Vector3.ZERO
+			_desired_facing = facing
 		&"charge":
 			_cancel_attack_state()
 			_start_charge()
@@ -523,7 +535,25 @@ func _cancel_attack_state() -> void:
 	_attack_phase = &"ready"
 	_attack_timer = 0.0
 	_pending_attack_target = null
-	_attack_cooldown = 0.0
+
+
+## Attack-move retains its formation slot and remaining waypoints throughout a strike.
+func _fight_on_route() -> bool:
+	if _attack_phase != &"ready":
+		return true
+	if not is_instance_valid(current_target) or not _is_target_engageable(current_target):
+		_acquire_target()
+	if current_target == null:
+		return false
+	_move_velocity = Vector3.ZERO
+	_in_melee = true
+	if _attack_cooldown <= 0.0:
+		_begin_attack(current_target)
+	return true
+
+
+func in_contact_combat() -> bool:
+	return _in_melee or _attack_phase != &"ready"
 
 
 func _acquire_target() -> void:
@@ -790,6 +820,7 @@ func _start_charge() -> void:
 	hold_facing = Vector3.ZERO
 	_move_velocity = Vector3.ZERO
 	_desired_facing = facing
+	attack_moving = false
 	is_charging = true
 	_charge_elapsed = 0.0
 	_charge_speed = _speed
