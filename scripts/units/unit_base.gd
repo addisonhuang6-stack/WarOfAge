@@ -14,6 +14,8 @@ static var _separation_frame: int = -1
 const SEPARATION_CELL_SIZE := 0.25
 const CONTACT_TOLERANCE := 0.02
 
+const Battlefield = preload("res://scripts/core/battlefield.gd")
+var terrain: Battlefield
 var data: UnitData
 var player_id: int = -1
 var instance_id: int = -1
@@ -108,7 +110,7 @@ func _exit_tree() -> void:
 
 
 func _physics_process(delta: float) -> void:
-	if hp <= 0.0 or _dying:
+	if delta <= 0.0 or hp <= 0.0 or _dying:
 		return
 
 	_in_melee = false
@@ -395,12 +397,12 @@ func _follow_path(delta: float) -> void:
 		var to := Vector3(next_point.x, 0.0, next_point.z)
 		var distance := from.distance_to(to)
 		var is_final := move_points.size() == 1
-		var stopped_enough := _move_velocity.length() <= maxf(_speed * 0.035, 0.06)
-		var waypoint_radius := _arrival_radius + maxf(_move_velocity.length() * delta, 0.001)
+		var waypoint_radius := _arrival_radius
 		if not is_final:
-			waypoint_radius = maxf(waypoint_radius, _move_velocity.length() * delta * 1.2)
-		if distance <= waypoint_radius and (not is_final or stopped_enough):
-			global_position = to
+			waypoint_radius += _move_velocity.length() * delta * _terrain_multiplier()
+		if distance <= waypoint_radius:
+			if is_final:
+				global_position = to
 			move_points.pop_front()
 			if is_final:
 				_move_velocity = Vector3.ZERO
@@ -410,6 +412,10 @@ func _follow_path(delta: float) -> void:
 		return
 	_move_velocity = _move_velocity.move_toward(Vector3.ZERO, _move_deceleration * delta)
 	_settle_move_facing()
+
+
+func _terrain_multiplier() -> float:
+	return terrain.speed_at(global_position, data.id == &"light_cavalry") if terrain != null else 1.0
 
 
 func _move_position(delta: float, target: Vector3, is_final: bool) -> void:
@@ -427,14 +433,11 @@ func _move_position(delta: float, target: Vector3, is_final: bool) -> void:
 		forward = direction
 	var alignment := clampf(forward.normalized().dot(direction), 0.0, 1.0)
 	var desired_speed := _speed * lerpf(_min_turn_speed_scale, 1.0, alignment)
+	var multiplier := _terrain_multiplier()
 	if is_final:
-		# 在理论制动距离之外再留出转向/速度插值的余量；越接近终点，
-		# 允许速度以 smoothstep 收束，避免最后一帧仍有明显滑速。
-		var braking_window := maxf(_speed * _speed / (2.0 * _move_deceleration) * 1.4, 0.1)
-		var braking_ratio := clampf((distance - _arrival_radius) / braking_window, 0.0, 1.0)
-		desired_speed = minf(desired_speed, _speed * smoothstep(0.0, 1.0, braking_ratio))
-		var terminal_speed := minf(_arrival_speed, maxf(distance - _arrival_radius, 0.0) / 0.16)
-		desired_speed = maxf(desired_speed, terminal_speed)
+		# Brake when the remaining distance requires it, including on short orders.
+		var stopping_speed := sqrt(2.0 * _move_deceleration * distance / multiplier)
+		desired_speed = minf(desired_speed, maxf(stopping_speed, _arrival_speed))
 
 	# 位移沿路径加速，朝向独立慢速追随；因此转向需要时间，但不会为了转身绕圈。
 	var desired_velocity := direction * desired_speed
@@ -443,7 +446,7 @@ func _move_position(delta: float, target: Vector3, is_final: bool) -> void:
 		rate = _move_deceleration
 	_move_velocity = _move_velocity.move_toward(desired_velocity, rate * delta)
 
-	var step := _move_velocity * delta
+	var step := _move_velocity * delta * multiplier
 	if is_final and step.length() >= distance and _move_velocity.dot(direction) > 0.0:
 		global_position = target
 		_move_velocity = Vector3.ZERO
@@ -834,7 +837,7 @@ func _process_charge(delta: float) -> void:
 	var max_speed := float(data.get_stat(&"charge_max_speed", _speed))
 	_charge_elapsed += delta
 	var ramp := clampf(_charge_elapsed / duration, 0.0, 1.0)
-	_charge_speed = lerpf(_speed, max_speed, ramp)
+	_charge_speed = lerpf(_speed, max_speed, ramp) * _terrain_multiplier()
 	if _charge_speed <= 0.05:
 		_cancel_charge()
 		return

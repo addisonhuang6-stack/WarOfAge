@@ -2,6 +2,11 @@
 	"maps": [
 		{
 			"id": "desert",
+			"march_speed": 0.85,
+			"infantry_speed": 0.7,
+			"cavalry_speed": 0.6,
+			"objective": [0, -1.12, 0.82],
+			"zones": [[-1.87, 0.12, 0.89, 1.68], [1.87, 0.12, 0.89, 1.68], [0, 1.62, 1.02, 0.65]],
 			"name": { "zh": "沙漠", "en": "Desert" },
 			"ground_texture": "res://assets/maps/desert.png",
 			"ground_tint": [1.0, 0.97, 0.9],
@@ -13,6 +18,11 @@
 		},
 		{
 			"id": "grassland",
+			"march_speed": 1.0,
+			"infantry_speed": 1.2,
+			"cavalry_speed": 1.4,
+			"objective": [0, 0, 0.85],
+			"zones": [[0, -1.72, 5.2, 0.61], [0, 1.72, 5.2, 0.61]],
 			"name": { "zh": "草原", "en": "Grassland" },
 			"ground_texture": "res://assets/maps/grassland.png",
 			"ground_tint": [1.0, 1.0, 1.0],
@@ -24,6 +34,11 @@
 		},
 		{
 			"id": "mountain",
+			"march_speed": 0.7,
+			"infantry_speed": 0.65,
+			"cavalry_speed": 0.4,
+			"objective": [0, 0.45, 0.69],
+			"zones": [[0, -2.38, 1.84, 2.15], [0, 3.28, 1.84, 2.15]],
 			"name": { "zh": "高山", "en": "Mountains" },
 			"ground_texture": "res://assets/maps/mountain.png",
 			"ground_tint": [1.0, 1.0, 1.0],

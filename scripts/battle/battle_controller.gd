@@ -3,6 +3,8 @@ extends Node3D
 ## 单机战斗场景控制器：搭建世界与 UI、生成双方单位、处理玩家输入、驱动敌方 AI。
 ## 所有玩家操作（移动）都封装为 Command，经 EventBus 下发（命令模式）。
 
+const Battlefield = preload("res://scripts/core/battlefield.gd")
+const ControlPoint = preload("res://scripts/battle/control_point.gd")
 const SETUP_PATH := "res://data/battle_setup.json"
 const UNIT_DATA_DIR := "res://data/units/"
 const CAMERA_ZOOM_MIN := 3.0
@@ -10,7 +12,7 @@ const CAMERA_ZOOM_MAX := 14.0
 const CAMERA_BOUNDS_MIN := Vector2(-9.0, -6.0)
 const CAMERA_BOUNDS_MAX := Vector2(9.0, 6.0)
 const CAMERA_POSITION_SMOOTH := 16.0
-const CAMERA_ZOOM_SMOOTH := 12.0
+const CAMERA_ZOOM_SMOOTH := 16.0
 const CAMERA_KEYBOARD_SMOOTH := 9.0
 
 var camera: Camera3D
@@ -18,6 +20,9 @@ var _camera_target_size: float = 5.0
 var _camera_target_position := Vector3(0.0, 10.0, 0.0)
 var _camera_base_position := Vector3(0.0, 10.0, 0.0)
 var _camera_keyboard_velocity := Vector2.ZERO
+var _camera_clock := 0
+var _last_group := -1
+var _last_group_time := 0
 var _camera_shake_time: float = 0.0
 var _camera_shake_strength: float = 0.0
 var _camera_shake_phase: float = 0.0
@@ -26,6 +31,9 @@ var _last_death_sound_msec: int = -1000
 var canvas_layer: CanvasLayer
 var selection_box: Control
 var instruction_label: Label
+var hint: Label
+var _actions := {}
+var _command_row: HBoxContainer
 var status_label: Label
 var map_label: Label
 var result_label: Label
@@ -35,6 +43,10 @@ var pause_label: Label
 var ui_font: SystemFont
 var environment: Environment
 var ground_mesh: MeshInstance3D
+var terrain: Battlefield
+var point := ControlPoint.new()
+var point_label: Label
+var _captured := false
 var current_map: Dictionary = {}
 var _decor_root: Node3D
 
@@ -61,6 +73,8 @@ var _press_position: Vector2 = Vector2.ZERO
 var _panning: bool = false
 var _enemy_ai_enabled: bool = false
 var _ai_timer: float = 0.5
+var _survivors := {}
+var _deployed := [0, 0]
 var _battle_over: bool = false
 var _battle_result: int = -1
 var control_groups: Dictionary = {}
@@ -80,8 +94,8 @@ func _ready() -> void:
 	_setup_world()
 	_setup_ui()
 	_load_unit_data()
-	_spawn_armies()
 	_apply_map()
+	_spawn_armies()
 	_build_regiment_cards()
 
 	EventBus.unit_died.connect(_on_unit_died)
@@ -95,22 +109,34 @@ func _ready() -> void:
 	_update_speed_hud()
 
 
-func _physics_process(delta: float) -> void:
-	_handle_keyboard_pan(delta)
-	_update_camera(delta)
-
-	_path_timer -= delta
+# Camera and pointer feedback use wall time, including while orders are paused.
+func _process(_delta: float) -> void:
+	var now := Time.get_ticks_usec()
+	var dt := clampf((now - _camera_clock) / 1000000.0, 0.0, 0.05)
+	_camera_clock = now
+	_handle_keyboard_pan(dt)
+	_update_camera(dt)
+	_path_timer -= dt
 	if _path_timer <= 0.0:
 		_path_timer = 0.1
 		_update_path_lines()
-		selection_box.queue_redraw()
+		_update_point_label()
 
-	_card_timer -= delta
+	_card_timer -= dt
 	if _card_timer <= 0.0:
 		_card_timer = 0.2
 		_update_regiment_cards()
+	selection_box.queue_redraw()
 
-	if _battle_over or not _enemy_ai_enabled:
+
+func _physics_process(delta: float) -> void:
+	if not _battle_over and delta > 0.0 and terrain != null:
+		var holder := point.update(units_by_id, terrain.objective, terrain.radius, delta)
+		if holder >= 0:
+			_captured = true
+			_battle_over = true
+			EventBus.battle_ended.emit(holder)
+	if _battle_over or not _enemy_ai_enabled or delta <= 0.0:
 		return
 	_ai_timer -= delta
 	if _ai_timer <= 0.0:
@@ -121,7 +147,8 @@ func _physics_process(delta: float) -> void:
 func _setup_world() -> void:
 	camera = Camera3D.new()
 	camera.projection = Camera3D.PROJECTION_ORTHOGONAL
-	camera.size = 5.0
+	var viewport_size := get_viewport().get_visible_rect().size
+	camera.size = clampf(13.4 * viewport_size.y / maxf(viewport_size.x, 1), 7.4, CAMERA_ZOOM_MAX)
 	camera.position = Vector3(0.0, 10.0, 0.0)
 	camera.rotation_degrees = Vector3(-90.0, 0.0, 0.0)
 	add_child(camera)
@@ -182,16 +209,36 @@ func _setup_ui() -> void:
 	ui_font = SystemFont.new()
 	ui_font.font_names = PackedStringArray(["PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Helvetica"])
 
-	instruction_label = _make_label(Vector2(12.0, 8.0), 15)
-	instruction_label.text = GameSettings.t("battle.instructions")
-
-	var counter_label := _make_label(Vector2(12.0, 50.0), 16)
-	counter_label.text = GameSettings.t("battle.counter")
-	counter_label.modulate = Color(1.0, 0.85, 0.4)
-
-	status_label = _make_label(Vector2(12.0, 74.0), 16)
-	map_label = _make_label(Vector2(12.0, 98.0), 16)
-	map_label.modulate = Color(0.72, 0.84, 1.0)
+	var header := ColorRect.new()
+	header.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+	header.offset_bottom = 74
+	header.color = Color("101a22eb")
+	header.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	canvas_layer.add_child(header)
+	status_label = _make_label(Vector2(20, 10), 17)
+	map_label = _make_label(Vector2(20, 40), 15)
+	map_label.modulate = Color("addbf5")
+	hint = _make_label(Vector2.ZERO, 15)
+	hint.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	hint.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	hint.offset_top = 12
+	hint.text = GameSettings.t("battle.quick")
+	instruction_label = _make_label(Vector2(16, 84), 15)
+	instruction_label.text = GameSettings.t("battle.instructions") + "\n" + GameSettings.t("battle.counter")
+	instruction_label.visible = false
+	var backdrop := StyleBoxFlat.new()
+	backdrop.bg_color = Color("101a22ed")
+	backdrop.set_content_margin_all(12)
+	backdrop.set_corner_radius_all(6)
+	instruction_label.add_theme_stylebox_override("normal", backdrop)
+	_build_commands()
+	point_label = _make_label(Vector2.ZERO, 16)
+	point_label.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
+	point_label.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	point_label.offset_right = -16
+	point_label.offset_top = 12
+	point_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	point_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	result_label = _make_label(Vector2(12.0, 128.0), 30)
 	result_label.visible = false
 	return_hint_label = _make_label(Vector2(12.0, 168.0), 17)
@@ -200,15 +247,9 @@ func _setup_ui() -> void:
 	return_hint_label.visible = false
 
 	speed_label = Label.new()
-	speed_label.anchor_left = 1.0
-	speed_label.anchor_right = 1.0
-	speed_label.anchor_top = 1.0
-	speed_label.anchor_bottom = 1.0
-	speed_label.offset_left = -430.0
-	speed_label.offset_right = -16.0
-	speed_label.offset_top = -160.0
-	speed_label.offset_bottom = -128.0
-	speed_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	speed_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	speed_label.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	speed_label.offset_top = 40
 	_style_overlay_label(speed_label, 15, Color(0.85, 0.88, 0.92))
 	canvas_layer.add_child(speed_label)
 
@@ -227,6 +268,56 @@ func _setup_ui() -> void:
 	pause_label.visible = false
 	_style_overlay_label(pause_label, 36, Color(1.0, 0.86, 0.35))
 	canvas_layer.add_child(pause_label)
+
+
+func _build_commands() -> void:
+	_command_row = HBoxContainer.new()
+	_command_row.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	_command_row.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	_command_row.offset_top = -163
+	_command_row.offset_bottom = -130
+	_command_row.add_theme_constant_override("separation", 5)
+	canvas_layer.add_child(_command_row)
+	var commands := {
+		"all": _select_all, "focus": _focus_selection, "halt": _issue_halt,
+		"charge": _issue_charge, "point": _focus_point, "help": _toggle_help,
+	}
+	for action in commands:
+		var button := Button.new()
+		button.text = GameSettings.t("action." + action)
+		button.focus_mode = Control.FOCUS_NONE
+		button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		button.add_theme_font_override("font", ui_font)
+		button.add_theme_font_size_override("font_size", 14)
+		button.custom_minimum_size.x = 105
+		for state in ["normal", "hover", "pressed", "disabled"]:
+			var style := StyleBoxFlat.new()
+			style.bg_color = {"normal": Color("172632"), "hover": Color("235478"),
+				"pressed": Color("1379a8"), "disabled": Color("1c2832cc")}[state]
+			style.set_corner_radius_all(4)
+			style.content_margin_left = 12
+			style.content_margin_right = 12
+			button.add_theme_stylebox_override(state, style)
+		button.pressed.connect(commands[action])
+		_command_row.add_child(button)
+		_actions[action] = button
+
+
+func _select_all() -> void:
+	selected_units.clear()
+	for regiment in player_regiments:
+		selected_units.append_array(regiment.alive_units(units_by_id))
+	_refresh_selection()
+
+
+func _focus_point() -> void:
+	if terrain != null:
+		_camera_target_position = Vector3(terrain.objective.x, camera.position.y, terrain.objective.z)
+		_camera_keyboard_velocity = Vector2.ZERO
+
+
+func _toggle_help() -> void:
+	instruction_label.visible = not instruction_label.visible
 
 
 func _style_overlay_label(label: Label, font_size: int, color: Color) -> void:
@@ -307,6 +398,7 @@ func _update_speed_hud() -> void:
 
 func _make_label(position: Vector2, font_size: int) -> Label:
 	var label := Label.new()
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	label.position = position
 	label.add_theme_font_override("font", ui_font)
 	label.add_theme_font_size_override("font_size", font_size)
@@ -349,11 +441,17 @@ func _spawn_armies() -> void:
 func _spawn_groups(groups: Variant, team_id: int) -> void:
 	if not (groups is Array):
 		return
+	var side := "player" if team_id == 0 else "enemy"
+	var army := WorldState.get_dot(WorldState.pending_engagement.get(side, ""))
+	var remaining: Dictionary = army.get("roster", {}).duplicate()
 	for group in groups:
 		if not (group is Dictionary):
 			continue
 		var type_name := str(group.get("type", ""))
 		var count := int(group.get("count", 0))
+		if army.has("roster"):
+			count = mini(count, remaining.get(type_name, 0))
+			remaining[type_name] = int(remaining.get(type_name, 0)) - count
 		if count <= 0 or not unit_types.has(type_name):
 			continue
 		var origin_data: Array = group.get("origin", [0.0, 0.0, 0.0])
@@ -374,7 +472,9 @@ func _spawn_groups(groups: Variant, team_id: int) -> void:
 
 func _spawn_unit(type_name: String, team_id: int, position: Vector3) -> void:
 	var unit := UnitBase.new()
+	unit.terrain = terrain
 	unit.data = unit_types[type_name]
+	_deployed[team_id] += 1
 	unit.player_id = team_id
 	unit.instance_id = next_unit_id
 	next_unit_id += 1
@@ -406,7 +506,7 @@ func _build_regiments() -> void:
 				regiment.icon_shape = type_units[index].data.shape
 				regiment.max_unit_hp = type_units[index].max_hp
 				regiment.display_name = "%s %s" % [
-					GameSettings.t("unit." + type_name),
+					GameSettings.t("card." + type_name),
 					_roman_numeral(int(index / regiment_size) + 1),
 				]
 				var end_index := mini(index + regiment_size, type_units.size())
@@ -437,7 +537,7 @@ func _build_regiment_cards() -> void:
 	card_bar.offset_left = -480.0
 	card_bar.offset_right = 480.0
 	card_bar.offset_top = -122.0
-	card_bar.offset_bottom = -18.0
+	card_bar.offset_bottom = -36.0
 	card_bar.alignment = BoxContainer.ALIGNMENT_CENTER
 	card_bar.add_theme_constant_override("separation", 8)
 	canvas_layer.add_child(card_bar)
@@ -461,6 +561,9 @@ func _apply_map() -> void:
 	if current_map.is_empty():
 		return
 	generator.apply(current_map, ground_mesh, environment, _decor_root, randi())
+	terrain = Battlefield.new(current_map)
+	terrain.paint(_decor_root, current_map.id)
+	_update_point_label()
 	if map_label != null:
 		map_label.text = _localized_map_text()
 
@@ -473,7 +576,8 @@ func _localized_map_text() -> String:
 	if names is Dictionary:
 		var name_dict: Dictionary = names
 		map_name = str(name_dict.get(GameSettings.language, name_dict.get("en", map_name)))
-	return GameSettings.t("battle.map") % map_name
+	return GameSettings.t("battle.map") % map_name + "  ·  " + GameSettings.t("terrain." + current_map.id) % [
+		roundi(terrain.infantry_speed * 100), roundi(terrain.cavalry_speed * 100)]
 
 
 func _select_single(unit: UnitBase) -> void:
@@ -644,16 +748,38 @@ func _mouse_to_ground(screen_position: Vector2) -> Vector3:
 	return origin + direction * t
 
 
-func _zoom_camera(factor: float) -> void:
-	_camera_target_size = clampf(_camera_target_size * factor, CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX)
+func _clamp_camera() -> void:
+	_camera_target_position.x = clampf(_camera_target_position.x, CAMERA_BOUNDS_MIN.x, CAMERA_BOUNDS_MAX.x)
+	_camera_target_position.z = clampf(_camera_target_position.z, CAMERA_BOUNDS_MIN.y, CAMERA_BOUNDS_MAX.y)
+
+
+func _zoom_camera(factor: float, cursor: Vector2) -> void:
+	var size := get_viewport().get_visible_rect().size
+	var offset := (cursor - size * 0.5) / maxf(size.y, 1.0)
+	var previous := _camera_target_size
+	_camera_target_size = clampf(previous * factor, CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX)
+	_camera_target_position += Vector3(offset.x, 0, offset.y) * (previous - _camera_target_size)
+	_clamp_camera()
 
 
 func _pan_camera(screen_delta: Vector2) -> void:
-	var viewport_height := maxf(get_viewport().get_visible_rect().size.y, 1.0)
-	var units_per_pixel := _camera_target_size * 2.0 / viewport_height
+	var units_per_pixel := camera.size / maxf(get_viewport().get_visible_rect().size.y, 1.0)
 	_camera_target_position += Vector3(-screen_delta.x, 0.0, -screen_delta.y) * units_per_pixel
-	_camera_target_position.x = clampf(_camera_target_position.x, CAMERA_BOUNDS_MIN.x, CAMERA_BOUNDS_MAX.x)
-	_camera_target_position.z = clampf(_camera_target_position.z, CAMERA_BOUNDS_MIN.y, CAMERA_BOUNDS_MAX.y)
+	_clamp_camera()
+	_camera_base_position = _camera_target_position
+	camera.position = _camera_base_position
+
+
+func _focus_selection() -> void:
+	if selected_units.is_empty():
+		return
+	var center := Vector3.ZERO
+	for unit in selected_units:
+		center += unit.global_position
+	center /= selected_units.size()
+	_camera_target_position = Vector3(center.x, camera.position.y, center.z)
+	_camera_keyboard_velocity = Vector2.ZERO
+	_clamp_camera()
 
 
 func _issue_move(points: Array[Vector3], order: StringName = &"move") -> void:
@@ -699,6 +825,8 @@ func _issue_move_for_units(units: Array[UnitBase], points: Array[Vector3], comma
 		tick += 1
 		EventBus.command_issued.emit(command)
 	if command_player_id == 0:
+		_path_timer = 0.0
+		_card_timer = 0.0
 		var color := Color.CORAL if order == &"attack_move" else Color(0.35, 0.82, 1.0, 0.9)
 		_show_command_pulse(center, color, 0.18 + _average_radius(valid_units) * 2.0)
 		GameSettings.play_move_confirm(0.86 if order == &"attack_move" else 1.0)
@@ -736,6 +864,8 @@ func _formation_slots(count: int, center: Vector3, forward: Vector3, average_rad
 
 
 func _issue_halt() -> void:
+	_path_timer = 0.0
+	_card_timer = 0.0
 	if selected_units.is_empty():
 		return
 	var command := Command.new()
@@ -752,6 +882,8 @@ func _issue_halt() -> void:
 
 
 func _issue_charge() -> void:
+	_path_timer = 0.0
+	_card_timer = 0.0
 	var unit_ids: Array[int] = []
 	var center := Vector3.ZERO
 	var count := 0
@@ -811,8 +943,15 @@ func _select_control_group(index: int) -> void:
 		var unit: UnitBase = units_by_id[unit_id]
 		if is_instance_valid(unit) and unit.hp > 0.0:
 			chosen.append(unit)
+	if chosen.is_empty():
+		return
 	selected_units = chosen
 	_refresh_selection()
+	var now := Time.get_ticks_msec()
+	if index == _last_group and now - _last_group_time < 350:
+		_focus_selection()
+	_last_group_time = now
+	_last_group = index
 
 
 func _digit_group(keycode: int) -> int:
@@ -951,8 +1090,17 @@ func _on_charge_impact(position: Vector3, strength: float) -> void:
 	_camera_shake_phase = 0.0
 
 
+# A drag released over the HUD must not remain active on the next click.
+func _input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and not event.pressed:
+		if event.button_index == MOUSE_BUTTON_MIDDLE:
+			_panning = false
+		elif event.button_index == MOUSE_BUTTON_LEFT and get_viewport().gui_get_hovered_control() != null:
+			_cancel_drag()
+
+
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed:
+	if event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_P or event.keycode == KEY_SPACE:
 			GameSettings.toggle_pause()
 			_update_speed_hud()
@@ -967,7 +1115,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif event.keycode == KEY_R:
 			get_tree().reload_current_scene()
 		elif event.keycode == KEY_ESCAPE:
-			_clear_selection()
+			if _drawing_path or _drawing_defense_line or _box_selecting:
+				_cancel_drag()
+			else:
+				_clear_selection()
 		elif not _battle_over:
 			var group_index := _digit_group(event.keycode)
 			if group_index > 0:
@@ -975,9 +1126,17 @@ func _unhandled_input(event: InputEvent) -> void:
 					_assign_control_group(group_index)
 				else:
 					_select_control_group(group_index)
+			elif event.keycode == KEY_F1:
+				_toggle_help()
+			elif event.keycode == KEY_Q:
+				_select_all()
+			elif event.keycode == KEY_F:
+				_focus_selection()
+			elif event.keycode == KEY_G:
+				_focus_point()
 			elif event.keycode == KEY_T:
 				_select_same_type()
-			elif event.keycode == KEY_H and not event.echo:
+			elif event.keycode == KEY_H:
 				_issue_halt()
 			elif event.keycode == KEY_C:
 				_issue_charge()
@@ -986,14 +1145,14 @@ func _unhandled_input(event: InputEvent) -> void:
 	# 视角缩放与平移：战斗结束后依然可用
 	if event is InputEventMouseButton and event.pressed:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
-			_zoom_camera(0.9)
+			_zoom_camera(pow(0.9, event.factor), event.position)
 			return
 		if event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			_zoom_camera(1.1)
+			_zoom_camera(pow(0.9, -event.factor), event.position)
 			return
 	if event is InputEventMagnifyGesture:
 		if event.factor > 0.0:
-			_zoom_camera(1.0 / event.factor)
+			_zoom_camera(1.0 / event.factor, event.position)
 		return
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_MIDDLE:
 		_panning = event.pressed
@@ -1009,10 +1168,21 @@ func _unhandled_input(event: InputEvent) -> void:
 		if event.button_index == MOUSE_BUTTON_LEFT:
 			_handle_left_button(event)
 		elif event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
+			_cancel_drag()
 			if not selected_units.is_empty():
 				_issue_move([_mouse_to_ground(event.position)], &"attack_move" if event.shift_pressed else &"move")
 	elif event is InputEventMouseMotion:
 		_handle_motion(event)
+
+
+func _cancel_drag() -> void:
+	_drawing_path = false
+	_drawing_defense_line = false
+	_box_selecting = false
+	_drag_path_world.clear()
+	_path_preview.clear()
+	_pressed_unit = null
+	selection_box.queue_redraw()
 
 
 func _handle_left_button(event: InputEventMouseButton) -> void:
@@ -1022,7 +1192,16 @@ func _handle_left_button(event: InputEventMouseButton) -> void:
 		_press_shift = event.shift_pressed
 		_selected_on_press = false
 
-		if (event.ctrl_pressed or event.meta_pressed) and not selected_units.is_empty() and _pressed_unit == null:
+		if event.alt_pressed or (event.shift_pressed and _pressed_unit == null):
+			_box_selecting = true
+			_box_select_start = event.position
+			_box_select_current = event.position
+			_box_shift = event.shift_pressed
+		elif event.double_click and _pressed_unit != null:
+			_select_single(_pressed_unit)
+			_select_same_type()
+			_pressed_unit = null
+		elif (event.ctrl_pressed or event.meta_pressed) and not selected_units.is_empty() and _pressed_unit == null:
 			_drawing_defense_line = true
 			_defense_line_start = _mouse_to_ground(event.position)
 			_defense_line_current = _defense_line_start
@@ -1052,13 +1231,13 @@ func _handle_left_button(event: InputEventMouseButton) -> void:
 	else:
 		if _drawing_defense_line:
 			_drawing_defense_line = false
-			_issue_defense_line(_defense_line_start, _defense_line_current)
+			_issue_defense_line(_defense_line_start, _mouse_to_ground(event.position))
 			_pressed_unit = null
 		elif _drawing_path:
 			_drawing_path = false
 			if _press_position.distance_to(event.position) <= 5.0:
 				if not _selected_on_press:
-					if _pressed_unit != null:
+					if is_instance_valid(_pressed_unit) and _pressed_unit.hp > 0:
 						if _press_shift:
 							_toggle_select(_pressed_unit)
 						else:
@@ -1066,6 +1245,7 @@ func _handle_left_button(event: InputEventMouseButton) -> void:
 					else:
 						_clear_selection()
 			else:
+				_sample_path(event.position)
 				_issue_move(_drag_path_world)
 			_drag_path_world.clear()
 			_path_preview.clear()
@@ -1074,10 +1254,21 @@ func _handle_left_button(event: InputEventMouseButton) -> void:
 		elif _box_selecting:
 			_box_selecting = false
 			if _press_position.distance_to(event.position) > 5.0:
-				_box_select(_box_select_start, _box_select_current, _box_shift)
-			else:
+				_box_select(_box_select_start, event.position, _box_shift)
+			elif not _box_shift:
 				_clear_selection()
 		selection_box.queue_redraw()
+
+
+# Keep a live endpoint, committing intermediate waypoints at a fixed screen spacing.
+func _sample_path(cursor: Vector2) -> void:
+	var world := _mouse_to_ground(cursor)
+	if _path_preview.size() > 1 and _path_preview[-2].distance_to(_path_preview[-1]) < 24.0:
+		_drag_path_world[-1] = world
+		_path_preview[-1] = cursor
+	elif _path_preview.is_empty() or _path_preview[-1].distance_to(cursor) > 0.01:
+		_drag_path_world.append(world)
+		_path_preview.append(cursor)
 
 
 func _handle_motion(event: InputEventMouseMotion) -> void:
@@ -1085,17 +1276,51 @@ func _handle_motion(event: InputEventMouseMotion) -> void:
 		_defense_line_current = _mouse_to_ground(event.position)
 		selection_box.queue_redraw()
 	elif _drawing_path:
-		var world := _mouse_to_ground(event.position)
-		if _drag_path_world.is_empty() or _drag_path_world.back().distance_to(world) >= 0.7:
-			_drag_path_world.append(world)
-			_path_preview.append(event.position)
+		_sample_path(event.position)
 		selection_box.queue_redraw()
 	elif _box_selecting:
 		_box_select_current = event.position
 		selection_box.queue_redraw()
 
 
+func _point_color() -> Color:
+	if point.occupants[0] and point.occupants[1]:
+		return Color("ffd477")
+	if point.progress > 0.0:
+		return Color("69d8ff")
+	if point.progress < 0.0:
+		return Color("ff806b")
+	return Color("ffebbd")
+
+
+func _update_point_label() -> void:
+	if terrain == null:
+		return
+	var name_key := "point." + str(current_map.id)
+	point_label.text = GameSettings.t(name_key) + "  ·  " + GameSettings.t("point.rule") % int(point.HOLD_TIME)
+	point_label.text += "\n" + GameSettings.t("point." + point.status()) + "   %.1f / %d s" % [absf(point.progress), int(point.HOLD_TIME)]
+	point_label.modulate = _point_color()
+
+
+func _draw_point() -> void:
+	if terrain == null:
+		return
+	var center := camera.unproject_position(terrain.objective)
+	var radius := center.distance_to(camera.unproject_position(terrain.objective + Vector3.RIGHT * terrain.radius))
+	var color := _point_color()
+	selection_box.draw_arc(center, radius, 0, TAU, 96, Color(0.05, 0.05, 0.05, 0.7), 5.0, true)
+	selection_box.draw_arc(center, radius, 0, TAU, 96, Color(color, 0.8), 2.0, true)
+	if point.progress != 0.0:
+		var end := -PI / 2 + TAU * absf(point.progress) / point.HOLD_TIME
+		var owner := Color("69d8ff") if point.progress > 0 else Color("ff806b")
+		selection_box.draw_arc(center, radius + 5, -PI / 2, end, 96, owner, 4.0, true)
+	for i in 4:
+		var axis := Vector2.RIGHT.rotated(i * PI / 2)
+		selection_box.draw_line(center + axis * (radius + 2), center + axis * (radius + 10), color, 3.0)
+
+
 func _draw_selection_box() -> void:
+	_draw_point()
 	if _box_selecting:
 		var rect := Rect2(_box_select_start, _box_select_current - _box_select_start).abs()
 		selection_box.draw_rect(rect, Color(0.35, 0.7, 1.0, 0.16), true)
@@ -1116,7 +1341,7 @@ func _draw_selection_box() -> void:
 
 
 func _draw_formation_preview() -> void:
-	if selected_units.size() < 2 or _drawing_defense_line:
+	if selected_units.size() < 2 or not _drawing_path or _path_preview.size() < 2:
 		return
 	var center := Vector3.ZERO
 	var forward := Vector3.ZERO
@@ -1211,6 +1436,8 @@ func _update_path_lines() -> void:
 	if _path_mesh == null:
 		return
 	_path_mesh.clear_surfaces()
+	if _battle_over:
+		return
 	var has_paths := false
 	for id in units_by_id:
 		var unit: UnitBase = units_by_id[id]
@@ -1259,6 +1486,9 @@ func _update_hud() -> void:
 			selected_spears += 1
 		elif unit.data.id == &"light_cavalry":
 			selected_cavalry += 1
+	_actions.focus.disabled = selected_units.is_empty()
+	_actions.halt.disabled = selected_units.is_empty()
+	_actions.charge.disabled = selected_cavalry == 0
 	var composition := ""
 	if selected_spears > 0 or selected_cavalry > 0:
 		var parts: Array[String] = []
@@ -1266,8 +1496,9 @@ func _update_hud() -> void:
 			parts.append("%s %d" % [GameSettings.t("unit.spearman"), selected_spears])
 		if selected_cavalry > 0:
 			parts.append("%s %d" % [GameSettings.t("unit.light_cavalry"), selected_cavalry])
-		composition = " [" + " · ".join(parts) + "]"
-	status_label.text = GameSettings.t("battle.status") % [player_count, enemy_count, selected_units.size(), composition]
+		composition = "   ·   ".join(parts)
+	hint.text = GameSettings.t("battle.quick") if composition.is_empty() else composition
+	status_label.text = GameSettings.t("battle.status") % [player_count, enemy_count, selected_units.size()]
 
 
 func _on_unit_died(unit: UnitBase) -> void:
@@ -1302,13 +1533,36 @@ func _check_battle_end() -> void:
 
 
 func _on_battle_ended(winner: int) -> void:
+	_cancel_drag()
+	_command_row.hide()
+	instruction_label.hide()
 	_battle_result = winner
+	_update_point_label()
+	selection_box.queue_redraw()
+	var surrendered := 0
+	for unit in units_by_id.values():
+		unit.set_physics_process(false)
+		if unit.hp <= 0:
+			continue
+		if unit.player_id != winner:
+			surrendered += 1
+		else:
+			var kind := str(unit.data.id)
+			_survivors[kind] = int(_survivors.get(kind, 0)) + 1
+	var losses := _deployed.duplicate()
+	var remaining := WorldState.headcount(_survivors)
+	losses[winner] -= remaining
+	losses[1 - winner] -= surrendered
+	return_hint_label.text = GameSettings.t("battle.survivors") % [losses[0], losses[1], remaining]
+	return_hint_label.text += "   " + GameSettings.t("battle.return_hint")
 	if winner == 0:
 		result_label.text = GameSettings.t("battle.victory")
 		result_label.modulate = Color(1.0, 0.9, 0.35)
 	else:
 		result_label.text = GameSettings.t("battle.defeat")
 		result_label.modulate = Color(1.0, 0.45, 0.4)
+	if _captured:
+		result_label.text += "  ·  " + GameSettings.t("point.taken") % surrendered
 	result_label.visible = true
 	return_hint_label.visible = true
 
@@ -1316,8 +1570,35 @@ func _on_battle_ended(winner: int) -> void:
 func _return_to_world() -> void:
 	if not _battle_over:
 		return
-	WorldState.resolve_battle("player" if _battle_result == 0 else "enemy")
+	WorldState.resolve_battle("player" if _battle_result == 0 else "enemy", _survivors)
 	get_tree().change_scene_to_file("res://scenes/macro_map.tscn")
+
+
+func _guard_point(soldiers: Array[UnitBase]) -> bool:
+	var available: Array[UnitBase] = []
+	for unit in soldiers:
+		if not unit.is_charging and not unit.in_contact_combat():
+			available.append(unit)
+	if available.is_empty():
+		return false
+	var intruders: Array[UnitBase] = []
+	for unit: UnitBase in units_by_id.values():
+		if unit.player_id == 0 and unit.hp > 0 and unit.global_position.distance_to(terrain.objective) <= terrain.radius:
+			intruders.append(unit)
+	var marching: Array[UnitBase] = []
+	for unit in available:
+		if not intruders.is_empty():
+			var goal := _nearest_unit(unit.global_position, intruders).global_position
+			if unit.move_points.is_empty() or unit.move_points.back().distance_to(goal) > UnitBase.CONTACT_TOLERANCE:
+				_issue_move_for_units([unit], [goal], 1, &"attack_move")
+		elif unit.move_points.is_empty():
+			if unit.global_position.distance_to(terrain.objective) > terrain.radius * 0.8:
+				marching.append(unit)
+		elif unit.move_points.back().distance_to(terrain.objective) > terrain.radius:
+			marching.append(unit)
+	if not marching.is_empty():
+		_issue_move_for_units(marching, [terrain.objective], 1, &"attack_move")
+	return true
 
 
 func _enemy_ai_step() -> void:
@@ -1326,11 +1607,16 @@ func _enemy_ai_step() -> void:
 		players.append_array(regiment.alive_units(units_by_id))
 	if players.is_empty():
 		return
+	# Reserve one regiment for the point, a second when the player contests it.
+	var guards := 2 if point.occupants[0] > 0 else 1
 	for regiment in enemy_regiments:
 		var soldiers := regiment.alive_units(units_by_id)
 		if soldiers.is_empty():
 			continue
 		var center := regiment.centroid(units_by_id)
+		if guards > 0 and terrain != null and _guard_point(soldiers):
+			guards -= 1
+			continue
 		var target := _nearest_unit(center, players)
 		var distance := center.distance_to(target.global_position)
 		# Use square slots on the approach. At the front, close the last gap

@@ -17,6 +17,7 @@ var speed_label: Label
 var pause_label: Label
 
 var selected_dot_id: String = ""
+var _march_speeds := {}
 var _frontline_timer: float = 0.0
 var _frontline_points: Array[Vector2] = []
 var _toast_timer: float = 0.0
@@ -29,6 +30,8 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	GameSettings.set_paused(false)
 	WorldState.ensure_initialized()
+	for biome in MapGenerator.new().load_maps():
+		_march_speeds[biome.id] = biome.get("march_speed", 1.0)
 	_build_ui()
 	_refresh_frontline()
 	_update_hud()
@@ -327,6 +330,10 @@ func _dot_pos(dot: Dictionary) -> Vector2:
 	return Vector2(0.5, 0.5)
 
 
+func _march_speed(position: Vector2) -> float:
+	return _march_speeds.get(WorldState.biome_at(position), 1.0)
+
+
 func _move_dots(delta: float) -> void:
 	var player_speed := float(WorldState.config.get("player_speed", 0.05))
 	var enemy_speed := float(WorldState.config.get("enemy_speed", 0.03))
@@ -339,7 +346,7 @@ func _move_dots(delta: float) -> void:
 			continue
 		var position := _dot_pos(dot)
 		var target: Vector2 = target_value
-		var speed := player_speed
+		var speed := player_speed * _march_speed(position)
 		var next_position := _move_toward(position, target, speed * delta)
 		dot["pos"] = next_position
 		if next_position.distance_to(target) <= 0.004:
@@ -363,7 +370,12 @@ func _move_dots(delta: float) -> void:
 			if candidate_distance < nearest_distance:
 				nearest = candidate
 				nearest_distance = candidate_distance
-		var speed := enemy_speed
+		# Rest depleted armies away from contact. Cut-off armies must keep moving.
+		if nearest_distance > 0.1 and not dot.get("encircled", false) and WorldState.headcount(dot.roster) * 2 < WorldState.headcount(WorldState.capacity.enemy):
+			dot.target = null
+			continue
+		var speed := enemy_speed * _march_speed(position)
+		dot.target = _dot_pos(nearest)
 		dot["pos"] = _move_toward(position, _dot_pos(nearest), speed * delta)
 
 
@@ -399,14 +411,13 @@ func _update_supply(delta: float) -> void:
 	for dot in WorldState.dots:
 		var encircled := _is_encircled(dot)
 		dot["encircled"] = encircled
-		if str(dot.get("faction", "")) != "player":
-			continue
 		var supply := float(dot.get("supply", max_supply))
 		if encircled:
 			supply = maxf(supply - drain * delta, 0.0)
 		else:
 			supply = minf(supply + recover * delta, max_supply)
 		dot["supply"] = supply
+		WorldState.reinforce(dot, delta, max_supply)
 		if supply <= low_threshold:
 			dot["supply_status"] = "shortage"
 		elif encircled:
@@ -490,7 +501,11 @@ func _update_hud() -> void:
 		else:
 			var max_supply := maxf(_supply_max(), 1.0)
 			var supply := clampf(float(selected_dot.get("supply", max_supply)), 0.0, max_supply)
-			var suffix := ""
+			var suffix := " · %d/%d" % [WorldState.headcount(selected_dot.roster), WorldState.headcount(WorldState.capacity.player)]
+			var pos := _dot_pos(selected_dot)
+			suffix += " · %s ×%.2f" % [GameSettings.t("map." + WorldState.biome_at(pos)), _march_speed(pos)]
+			if selected_dot.get("rest", 0.0) > 0:
+				suffix += GameSettings.t("macro.rest")
 			if bool(selected_dot.get("encircled", false)):
 				suffix += " · " + GameSettings.t("macro.supply_cut")
 			if str(selected_dot.get("supply_status", "normal")) == "shortage":
@@ -530,7 +545,8 @@ func _draw_map() -> void:
 		var label_data: Dictionary = label_value
 		var position_data: Array = label_data.get("pos", [0.5, 0.5])
 		var label_position := Vector2(float(position_data[0]) * size.x, float(position_data[1]) * size.y)
-		var label_text := GameSettings.t("map." + str(label_data.get("map", "grassland")))
+		var biome := str(label_data.get("map", "grassland"))
+		var label_text := GameSettings.t("map." + biome) + " ×%.2f" % _march_speeds.get(biome, 1.0)
 		map_canvas.draw_string(
 			ui_font, label_position - Vector2(22.0, 0.0), label_text,
 			HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(0.0, 0.0, 0.0, 0.75)
@@ -585,7 +601,7 @@ func _draw_map() -> void:
 		var radius := 9.0 + float(dot.get("strength", 1)) * 1.5
 		map_canvas.draw_circle(center, radius, color)
 		map_canvas.draw_arc(center, radius + 2.0, 0.0, TAU, 32, Color(0.0, 0.0, 0.0, 0.6), 2.0)
-		map_canvas.draw_circle(center, radius * 0.28, Color(0.98, 0.98, 0.95, 0.9))
+		map_canvas.draw_string(ThemeDB.fallback_font, center + Vector2(-12, 4), str(WorldState.headcount(dot.roster)), HORIZONTAL_ALIGNMENT_CENTER, 24, 12, Color.BLACK)
 		if bool(dot.get("encircled", false)):
 			map_canvas.draw_arc(center, radius + 10.0, 0.0, TAU, 40, Color(0.0, 0.0, 0.0, 0.95), 3.0)
 		if faction == "player":
@@ -682,7 +698,7 @@ func _on_map_gui_input(event: InputEvent) -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if _transitioning:
 		return
-	if event is InputEventKey and event.pressed:
+	if event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_P or event.keycode == KEY_SPACE:
 			GameSettings.toggle_pause()
 			_update_speed_hud()
@@ -692,6 +708,12 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif event.keycode == KEY_BRACKETRIGHT or event.keycode == KEY_EQUAL:
 			GameSettings.adjust_game_speed(1)
 			_update_speed_hud()
+		elif event.keycode == KEY_H:
+			var army := WorldState.get_dot(selected_dot_id)
+			if not army.is_empty():
+				army.target = null
+				map_canvas.queue_redraw()
+				_update_hud()
 		elif event.keycode == KEY_ESCAPE:
 			get_tree().change_scene_to_file(MENU_SCENE)
 

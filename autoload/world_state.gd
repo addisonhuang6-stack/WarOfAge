@@ -5,6 +5,7 @@ signal changed
 
 const WORLD_PATH := "res://data/world_map.json"
 
+var capacity: Dictionary = {}
 var initialized: bool = false
 var config: Dictionary = {}
 var bases: Dictionary = {}
@@ -32,6 +33,14 @@ func ensure_initialized() -> void:
 
 func _load_world() -> void:
 	initialized = true
+	capacity.clear()
+	var setup: Dictionary = JSON.parse_string(FileAccess.get_file_as_string("res://data/battle_setup.json"))
+	for side in ["player", "enemy"]:
+		var counts := {}
+		for group in setup[side]:
+			var kind := str(group.type)
+			counts[kind] = int(counts.get(kind, 0)) + int(group.count)
+		capacity[side] = counts
 	var file := FileAccess.open(WORLD_PATH, FileAccess.READ)
 	if file == null:
 		push_error("WorldState: 无法读取 %s" % WORLD_PATH)
@@ -64,6 +73,7 @@ func _make_dot(raw: Dictionary) -> Dictionary:
 		"faction": str(raw.get("faction", "player")),
 		"pos": _to_vec2(raw.get("pos", [0.5, 0.5])),
 		"target": null,
+		"roster": capacity[str(raw.get("faction", "player"))].duplicate(),
 		"strength": int(raw.get("strength", 1)),
 		"supply": max_supply,
 		"supply_status": "normal",
@@ -131,11 +141,16 @@ func begin_engagement(player_id: String, enemy_id: String, map_id: String = "") 
 
 
 ## 微观战斗结束：败方军队从世界地图上移除。
-func resolve_battle(winner: String) -> void:
+func resolve_battle(winner: String, survivors: Dictionary) -> void:
 	last_result = winner
 	if pending_engagement.is_empty():
 		changed.emit()
 		return
+	var victor := get_dot(pending_engagement[winner])
+	if not victor.is_empty():
+		victor.roster = survivors.duplicate()
+		victor.target = null
+		victor.rest = 0.0
 	var loser_id := str(pending_engagement.get("enemy", "")) if winner == "player" else str(pending_engagement.get("player", ""))
 	pending_engagement.clear()
 	for index in range(dots.size() - 1, -1, -1):
@@ -143,3 +158,31 @@ func resolve_battle(winner: String) -> void:
 			dots.remove_at(index)
 			break
 	changed.emit()
+
+func headcount(roster: Dictionary) -> int:
+	var total := 0
+	for count in roster.values():
+		total += int(count)
+	return total
+
+
+func reinforce(dot: Dictionary, delta: float, max_supply: float) -> void:
+	var limits: Dictionary = capacity[dot.faction]
+	var roster: Dictionary = dot.roster
+	if dot.target != null or dot.encircled or dot.supply < max_supply or headcount(roster) >= headcount(limits):
+		dot.rest = 0.0
+		return
+	dot.rest = float(dot.get("rest", 0.0)) + delta
+	while dot.rest >= 3.0:
+		dot.rest -= 3.0
+		# Restore the most depleted troop type first.
+		var lowest := 1.0
+		var choice := ""
+		for kind in limits:
+			var ratio := float(roster.get(kind, 0)) / maxi(1, limits[kind])
+			if ratio < lowest:
+				lowest = ratio
+				choice = kind
+		if choice.is_empty():
+			break
+		roster[choice] = int(roster.get(choice, 0)) + 1
